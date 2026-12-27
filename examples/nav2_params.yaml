@@ -1,0 +1,27 @@
+amcl:
+  ros__parameters:
+    use_sim_time: true
+    robot_base_frame: base_footprint
+
+bt_navigator:
+  ros__parameters:
+    use_sim_time: true
+    robot_base_frame: base_footprint
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      use_sim_time: true
+      robot_base_frame: base_footprint
+      robot_radius: 0.28
+      inflation_layer:
+        inflation_radius: 0.55
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      use_sim_time: true
+      robot_base_frame: base_footprint
+      robot_radius: 0.28
+      inflation_layer:
+        inflation_radius: 0.55

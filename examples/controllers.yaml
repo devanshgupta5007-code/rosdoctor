@@ -1,0 +1,6 @@
+diff_drive_controller:
+  ros__parameters:
+    left_wheel_names: ["left_wheel_joint"]
+    right_wheel_names: ["right_wheel_joint"]
+    wheel_radius: 0.10
+    wheel_separation: 0.44
