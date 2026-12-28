@@ -11,11 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import matplotlib
 import numpy as np
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 from rosbags.highlevel import AnyReader
 
 from rosdoctor import __version__
@@ -60,6 +56,10 @@ class BagReport:
 
 
 def _quat_to_roll_pitch_deg(x: float, y: float, z: float, w: float) -> tuple[float, float]:
+    norm = math.sqrt(x * x + y * y + z * z + w * w)
+    if norm <= 0.0:
+        return 0.0, 0.0
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
     sinr = 2.0 * (w * x + y * z)
     cosr = 1.0 - 2.0 * (x * x + y * y)
     roll = math.atan2(sinr, cosr)
@@ -68,8 +68,16 @@ def _quat_to_roll_pitch_deg(x: float, y: float, z: float, w: float) -> tuple[flo
     return abs(math.degrees(roll)), abs(math.degrees(pitch))
 
 
+def _pick_topic(series_map: dict[str, list[Any]], requested: str | None, preferred: str) -> str | None:
+    if requested is not None:
+        return requested if requested in series_map else None
+    if preferred in series_map:
+        return preferred
+    return min(series_map) if series_map else None
+
+
 def _msg_to_compact_dict(msg: Any, msgtype: str) -> dict[str, Any]:
-    if "Twist" in msgtype and hasattr(msg, "linear"):
+    if "Twist" in msgtype and (hasattr(msg, "linear") or hasattr(msg, "twist")):
         tw = msg.twist if hasattr(msg, "twist") else msg
         return {
             "vx": round(float(tw.linear.x), 4),
@@ -87,10 +95,69 @@ def _msg_to_compact_dict(msg: Any, msgtype: str) -> dict[str, Any]:
             "wz": round(float(tw.angular.z), 4),
         }
     if "Imu" in msgtype and hasattr(msg, "orientation"):
+        cov = getattr(msg, "orientation_covariance", None)
+        if cov is not None and len(cov) > 0 and float(cov[0]) < 0.0:
+            return {"orientation_valid": False}
         q = msg.orientation
         r, p = _quat_to_roll_pitch_deg(float(q.x), float(q.y), float(q.z), float(q.w))
         return {"roll_deg": round(r, 2), "pitch_deg": round(p, 2)}
+    if "LaserScan" in msgtype and hasattr(msg, "ranges"):
+        lo = float(getattr(msg, "range_min", 0.0))
+        hi = float(getattr(msg, "range_max", 0.0))
+        valid = [
+            r
+            for r in (float(v) for v in msg.ranges)
+            if math.isfinite(r) and r > 0.0 and r >= lo and (hi <= 0.0 or r <= hi)
+        ]
+        return {
+            "n": len(msg.ranges),
+            "valid": len(valid),
+            "min_range": round(min(valid), 4) if valid else None,
+            "max_range": round(max(valid), 4) if valid else None,
+        }
+    if "JointState" in msgtype and hasattr(msg, "name"):
+        return {
+            "names": list(msg.name),
+            "position": [round(float(v), 4) for v in getattr(msg, "position", ())],
+            "velocity": [round(float(v), 4) for v in getattr(msg, "velocity", ())],
+        }
+    if "BatteryState" in msgtype and hasattr(msg, "voltage"):
+        pct = float(getattr(msg, "percentage", float("nan")))
+        cur = float(getattr(msg, "current", float("nan")))
+        return {
+            "voltage": round(float(msg.voltage), 3),
+            "percentage": round(pct, 3) if math.isfinite(pct) else None,
+            "current": round(cur, 3) if math.isfinite(cur) else None,
+        }
+    if "PoseStamped" in msgtype and hasattr(msg, "pose"):
+        p = msg.pose.position
+        q = msg.pose.orientation
+        qx, qy, qz, qw = float(q.x), float(q.y), float(q.z), float(q.w)
+        r, pitch = _quat_to_roll_pitch_deg(qx, qy, qz, qw)
+        norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        if norm > 0.0:
+            qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+            yaw = math.degrees(math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)))
+        else:
+            yaw = 0.0
+        return {
+            "x": round(float(p.x), 4),
+            "y": round(float(p.y), 4),
+            "z": round(float(p.z), 4),
+            "roll_deg": round(r, 2),
+            "pitch_deg": round(pitch, 2),
+            "yaw_deg": round(yaw, 2),
+        }
     return {"summary": str(msg)[:160]}
+
+
+def _nearest_index(sorted_t: np.ndarray, target: float) -> int:
+    idx = int(np.searchsorted(sorted_t, target))
+    if idx == 0:
+        return 0
+    if idx >= len(sorted_t):
+        return len(sorted_t) - 1
+    return idx - 1 if (target - sorted_t[idx - 1]) <= (sorted_t[idx] - target) else idx
 
 
 def inspect_bag(
@@ -99,6 +166,8 @@ def inspect_bag(
     detect_anomalies: bool = True,
     max_tilt_deg: float = 55.0,
     stall_window_s: float = 2.0,
+    cmd_topic: str | None = None,
+    odom_topic: str | None = None,
 ) -> BagReport:
     """Inspect a rosbag2 directory or .mcap file and optionally detect anomalies."""
     path = Path(bag_path).resolve()
@@ -107,10 +176,13 @@ def inspect_bag(
 
     timestamps_by_topic: dict[str, list[float]] = defaultdict(list)
     types_by_topic: dict[str, str] = {}
+    ts_jumps: dict[str, list[float | int]] = {}  # [count, first_t, first_prev]
     issues: list[Issue] = []
 
-    cmd_vel_series: list[tuple[float, float]] = []
-    odom_series: list[tuple[float, float, float, float]] = []  # t, x, y, speed
+    cmd_vel_by_topic: dict[str, list[tuple[float, float, float]]] = defaultdict(list)  # t, v, |wz|
+    odom_by_topic: dict[str, list[tuple[float, float, float, float, float]]] = defaultdict(
+        list
+    )  # t, x, y, v, |wz|
     tilt_flagged = False
     diag_flagged: set[str] = set()
 
@@ -128,13 +200,11 @@ def inspect_bag(
             t = (ts_ns - start_ns) / 1e9
             tlist = timestamps_by_topic[conn.topic]
             if detect_anomalies and tlist and t < tlist[-1] - 1e-4:
-                issues.append(
-                    Issue(
-                        "error",
-                        "TIMESTAMP_JUMP",
-                        f"Topic '{conn.topic}' jumped backward at t={t:.2f}s (prev={tlist[-1]:.2f}s)",
-                    )
-                )
+                entry = ts_jumps.get(conn.topic)
+                if entry is None:
+                    ts_jumps[conn.topic] = [1, t, tlist[-1]]
+                else:
+                    entry[0] = int(entry[0]) + 1
             tlist.append(t)
 
             if not detect_anomalies:
@@ -149,16 +219,22 @@ def inspect_bag(
 
                 if mt.endswith("/Twist") and hasattr(msg, "linear"):
                     spd = math.hypot(float(msg.linear.x), float(msg.linear.y))
-                    cmd_vel_series.append((t, spd))
+                    wz = abs(float(msg.angular.z))
+                    cmd_vel_by_topic[conn.topic].append((t, spd, wz))
                 elif mt.endswith("/TwistStamped") and hasattr(msg, "twist"):
                     spd = math.hypot(float(msg.twist.linear.x), float(msg.twist.linear.y))
-                    cmd_vel_series.append((t, spd))
+                    wz = abs(float(msg.twist.angular.z))
+                    cmd_vel_by_topic[conn.topic].append((t, spd, wz))
                 elif mt.endswith("/Odometry") and hasattr(msg, "pose"):
                     p = msg.pose.pose.position
                     tw = msg.twist.twist
                     spd = math.hypot(float(tw.linear.x), float(tw.linear.y))
-                    odom_series.append((t, float(p.x), float(p.y), spd))
+                    wz = abs(float(tw.angular.z))
+                    odom_by_topic[conn.topic].append((t, float(p.x), float(p.y), spd, wz))
                 elif mt.endswith("/Imu") and hasattr(msg, "orientation") and not tilt_flagged:
+                    cov = getattr(msg, "orientation_covariance", None)
+                    if cov is not None and len(cov) > 0 and float(cov[0]) < 0.0:
+                        continue
                     q = msg.orientation
                     r_deg, p_deg = _quat_to_roll_pitch_deg(float(q.x), float(q.y), float(q.z), float(q.w))
                     if r_deg > max_tilt_deg or p_deg > max_tilt_deg:
@@ -183,6 +259,15 @@ def inspect_bag(
                                     f"Diagnostic error from '{st.name}' at t={t:.2f}s: {st.message}",
                                 )
                             )
+
+    for topic, (cnt, first_t, first_prev) in sorted(ts_jumps.items()):
+        issues.append(
+            Issue(
+                "error",
+                "TIMESTAMP_JUMP",
+                f"Topic '{topic}' jumped backward {int(cnt)} time(s) (first at t={first_t:.2f}s, prev={first_prev:.2f}s)",
+            )
+        )
 
     topic_stats: list[TopicStats] = []
     for topic, tlist in sorted(timestamps_by_topic.items()):
@@ -210,31 +295,57 @@ def inspect_bag(
                     )
                 )
 
-    # Check cmd_vel vs odom stall
-    if detect_anomalies and cmd_vel_series and odom_series:
+    # Check cmd_vel vs odom linear and angular stalls on selected topics
+    cmd_key = _pick_topic(cmd_vel_by_topic, cmd_topic, "/cmd_vel")
+    odom_key = _pick_topic(odom_by_topic, odom_topic, "/odom")
+    if detect_anomalies and cmd_key and odom_key:
+        odom_series = sorted(odom_by_topic[odom_key], key=lambda o: o[0])
         odom_t = np.array([o[0] for o in odom_series])
         odom_v = np.array([o[3] for o in odom_series])
-        stall_start: float | None = None
-        for ct, cv in cmd_vel_series:
-            if cv < 0.15:
-                stall_start = None
-                continue
-            idx = int(np.argmin(np.abs(odom_t - ct)))
-            if abs(odom_t[idx] - ct) <= 0.5 and odom_v[idx] < 0.02:
-                if stall_start is None:
-                    stall_start = ct
-                elif ct - stall_start >= stall_window_s:
-                    issues.append(
-                        Issue(
-                            "error",
-                            "CMD_VEL_STALL",
-                            f"Robot commanded >0.15 m/s but odom speed <0.02 m/s from t={stall_start:.1f}s to t={ct:.1f}s",
-                            hint="Check wheel slip, obstacle clipping, costmap block, or ros2_control effort limits.",
+        odom_wz = np.array([o[4] for o in odom_series])
+        lin_stall_start: float | None = None
+        ang_stall_start: float | None = None
+        lin_reported = False
+        ang_reported = False
+        for ct, cv, cwz in cmd_vel_by_topic[cmd_key]:
+            idx = _nearest_index(odom_t, ct)
+            close = abs(float(odom_t[idx]) - ct) <= 0.5
+            if not lin_reported:
+                if cv >= 0.15 and close and odom_v[idx] < 0.02:
+                    if lin_stall_start is None:
+                        lin_stall_start = ct
+                    elif ct - lin_stall_start >= stall_window_s:
+                        lin_reported = True
+                        issues.append(
+                            Issue(
+                                "error",
+                                "CMD_VEL_STALL",
+                                f"Robot commanded >0.15 m/s on '{cmd_key}' but '{odom_key}' speed <0.02 m/s "
+                                f"from t={lin_stall_start:.1f}s to t={ct:.1f}s",
+                                hint="Check wheel slip, obstacle clipping, costmap block, or ros2_control effort limits.",
+                            )
                         )
-                    )
-                    break
-            else:
-                stall_start = None
+                else:
+                    lin_stall_start = None
+            if not ang_reported:
+                if cwz >= 0.3 and close and odom_wz[idx] < 0.03:
+                    if ang_stall_start is None:
+                        ang_stall_start = ct
+                    elif ct - ang_stall_start >= stall_window_s:
+                        ang_reported = True
+                        issues.append(
+                            Issue(
+                                "error",
+                                "CMD_VEL_STALL",
+                                f"Robot commanded >=0.3 rad/s on '{cmd_key}' but '{odom_key}' angular speed <0.03 rad/s "
+                                f"from t={ang_stall_start:.1f}s to t={ct:.1f}s",
+                                hint="Check wheel traction, caster lock, obstacle contact, or yaw torque limits.",
+                            )
+                        )
+                else:
+                    ang_stall_start = None
+            if lin_reported and ang_reported:
+                break
 
     return BagReport(
         bag_path=str(path),
@@ -252,20 +363,60 @@ def slice_bag_topic(
     start_s: float = 0.0,
     end_s: float | None = None,
     max_samples: int = 30,
+    uniform: bool = False,
 ) -> list[dict[str, Any]]:
     """Return compact JSON-serializable samples for a topic within [start_s, end_s]."""
     path = Path(bag_path).resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"bagprobe: bag path not found: {path}")
+    if max_samples <= 0:
+        return []
+
     samples: list[dict[str, Any]] = []
     with AnyReader([path]) as reader:
         start_ns = reader.start_time or 0
         conns = [c for c in reader.connections if c.topic == topic]
-        for conn, ts_ns, raw in reader.messages(connections=conns):
+        if not conns:
+            return []
+        q_start = start_ns + int(start_s * 1e9)
+        q_stop = start_ns + int(end_s * 1e9) + 1 if end_s is not None else None
+        if uniform:
+            raw_msgs: list[tuple[float, str, bytes]] = []
+            for conn, ts_ns, raw in reader.messages(connections=conns, start=q_start, stop=q_stop):
+                t = (ts_ns - start_ns) / 1e9
+                if t < start_s:
+                    continue
+                if end_s is not None and t > end_s:
+                    break
+                raw_msgs.append((t, conn.msgtype, raw))
+            if not raw_msgs:
+                return []
+            idxs = (
+                range(len(raw_msgs))
+                if len(raw_msgs) <= max_samples
+                else np.linspace(0, len(raw_msgs) - 1, max_samples, dtype=int).tolist()
+            )
+            for i in idxs:
+                t, msgtype, raw = raw_msgs[i]
+                try:
+                    msg = reader.deserialize(raw, msgtype)
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                row = {"t": round(t, 3)}
+                row.update(_msg_to_compact_dict(msg, msgtype))
+                samples.append(row)
+            return samples
+
+        for conn, ts_ns, raw in reader.messages(connections=conns, start=q_start, stop=q_stop):
             t = (ts_ns - start_ns) / 1e9
             if t < start_s:
                 continue
             if end_s is not None and t > end_s:
                 break
-            msg = reader.deserialize(raw, conn.msgtype)
+            try:
+                msg = reader.deserialize(raw, conn.msgtype)
+            except Exception:  # noqa: BLE001, S112
+                continue
             row = {"t": round(t, 3)}
             row.update(_msg_to_compact_dict(msg, conn.msgtype))
             samples.append(row)
@@ -274,11 +425,25 @@ def slice_bag_topic(
     return samples
 
 
-def plot_bag_summary(bag_path: str | Path, out_path: str | Path) -> str:
+def plot_bag_summary(
+    bag_path: str | Path,
+    out_path: str | Path,
+    *,
+    cmd_topic: str | None = None,
+    odom_topic: str | None = None,
+) -> str:
     """Render a clean 2-panel diagnostic PNG (cmd_vel vs odom speed + XY path or topic activity)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     path = Path(bag_path).resolve()
-    cmd_t, cmd_v = [], []
-    odom_t, odom_x, odom_y, odom_v = [], [], [], []
+    if not path.exists():
+        raise FileNotFoundError(f"bagprobe: bag path not found: {path}")
+
+    cmd_by_topic: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    odom_by_topic: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
     topic_counts: dict[str, int] = defaultdict(int)
 
     with AnyReader([path]) as reader:
@@ -288,27 +453,36 @@ def plot_bag_summary(bag_path: str | Path, out_path: str | Path) -> str:
             topic_counts[conn.topic] += 1
             mt = conn.msgtype
             if mt.endswith(("/Twist", "/TwistStamped")):
-                msg = reader.deserialize(raw, mt)
+                try:
+                    msg = reader.deserialize(raw, mt)
+                except Exception:  # noqa: BLE001, S112
+                    continue
                 tw = msg.twist if hasattr(msg, "twist") else msg
-                cmd_t.append(t)
-                cmd_v.append(math.hypot(float(tw.linear.x), float(tw.linear.y)))
+                cmd_by_topic[conn.topic].append((t, math.hypot(float(tw.linear.x), float(tw.linear.y))))
             elif mt.endswith("/Odometry"):
-                msg = reader.deserialize(raw, mt)
+                try:
+                    msg = reader.deserialize(raw, mt)
+                except Exception:  # noqa: BLE001, S112
+                    continue
                 p = msg.pose.pose.position
                 tw = msg.twist.twist
-                odom_t.append(t)
-                odom_x.append(float(p.x))
-                odom_y.append(float(p.y))
-                odom_v.append(math.hypot(float(tw.linear.x), float(tw.linear.y)))
+                odom_by_topic[conn.topic].append(
+                    (t, float(p.x), float(p.y), math.hypot(float(tw.linear.x), float(tw.linear.y)))
+                )
+
+    cmd_key = _pick_topic(cmd_by_topic, cmd_topic, "/cmd_vel")
+    odom_key = _pick_topic(odom_by_topic, odom_topic, "/odom")
+    cmd_rows = cmd_by_topic[cmd_key] if cmd_key else []
+    odom_rows = odom_by_topic[odom_key] if odom_key else []
 
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.4), dpi=130)
     ax0, ax1 = axes
 
-    if cmd_t or odom_t:
-        if cmd_t:
-            ax0.plot(cmd_t, cmd_v, label="cmd_vel (m/s)", linewidth=1.8, color="#2563eb")
-        if odom_t:
-            ax0.plot(odom_t, odom_v, label="odom speed (m/s)", linewidth=1.8, color="#dc2626")
+    if cmd_rows or odom_rows:
+        if cmd_rows:
+            ax0.plot([r[0] for r in cmd_rows], [r[1] for r in cmd_rows], label=f"{cmd_key} (m/s)", linewidth=1.8, color="#2563eb")
+        if odom_rows:
+            ax0.plot([r[0] for r in odom_rows], [r[3] for r in odom_rows], label=f"{odom_key} speed (m/s)", linewidth=1.8, color="#dc2626")
         ax0.set_title("Commanded vs Actual Speed")
         ax0.set_xlabel("Time (s)")
         ax0.set_ylabel("Speed (m/s)")
@@ -318,10 +492,12 @@ def plot_bag_summary(bag_path: str | Path, out_path: str | Path) -> str:
         ax0.text(0.5, 0.5, "No Twist/Odometry topics", ha="center", va="center")
         ax0.set_title("Speed Profile")
 
-    if odom_x:
-        ax1.plot(odom_x, odom_y, linewidth=1.8, color="#0f766e", label="odom path")
-        ax1.scatter([odom_x[0]], [odom_y[0]], color="#16a34a", s=50, label="start", zorder=5)
-        ax1.scatter([odom_x[-1]], [odom_y[-1]], color="#dc2626", s=50, label="end", zorder=5)
+    if odom_rows:
+        ox = [r[1] for r in odom_rows]
+        oy = [r[2] for r in odom_rows]
+        ax1.plot(ox, oy, linewidth=1.8, color="#0f766e", label="odom path")
+        ax1.scatter([ox[0]], [oy[0]], color="#16a34a", s=50, label="start", zorder=5)
+        ax1.scatter([ox[-1]], [oy[-1]], color="#dc2626", s=50, label="end", zorder=5)
         ax1.set_aspect("equal", adjustable="datalim")
         ax1.set_title("XY Trajectory")
         ax1.set_xlabel("X (m)")
@@ -359,6 +535,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("bag", help="Path to rosbag2 directory or .mcap file")
     p.add_argument("--max-tilt", type=float, default=55.0)
     p.add_argument("--stall-sec", type=float, default=2.0)
+    p.add_argument("--cmd-topic", default=None)
+    p.add_argument("--odom-topic", default=None)
     p.add_argument("--json", action="store_true", dest="as_json")
 
     p = sub.add_parser("slice", help="Extract compact JSON samples from a topic time window")
@@ -367,10 +545,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--start", type=float, default=0.0)
     p.add_argument("--end", type=float, default=None)
     p.add_argument("--max", type=int, default=30, dest="max_samples")
+    p.add_argument("--uniform", action="store_true", help="Sample uniformly across [start, end]")
 
     p = sub.add_parser("plot", help="Render a 2-panel diagnostic PNG (speed + trajectory)")
     p.add_argument("bag", help="Path to rosbag2 directory or .mcap file")
     p.add_argument("--out", required=True, help="Output PNG path")
+    p.add_argument("--cmd-topic", default=None)
+    p.add_argument("--odom-topic", default=None)
 
     return ap
 
@@ -394,6 +575,8 @@ def main(argv: list[str] | None = None) -> int:
                 detect_anomalies=True,
                 max_tilt_deg=args.max_tilt,
                 stall_window_s=args.stall_sec,
+                cmd_topic=args.cmd_topic,
+                odom_topic=args.odom_topic,
             )
             if args.as_json:
                 print(json.dumps(rep.to_dict(), indent=2))
@@ -412,12 +595,18 @@ def main(argv: list[str] | None = None) -> int:
                 start_s=args.start,
                 end_s=args.end,
                 max_samples=args.max_samples,
+                uniform=args.uniform,
             )
             print(json.dumps(rows, indent=2))
             return 0
 
         if args.cmd == "plot":
-            out = plot_bag_summary(args.bag, args.out)
+            out = plot_bag_summary(
+                args.bag,
+                args.out,
+                cmd_topic=args.cmd_topic,
+                odom_topic=args.odom_topic,
+            )
             print(out)
             return 0
     except (FileNotFoundError, RuntimeError, ValueError) as exc:

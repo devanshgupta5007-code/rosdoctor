@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
+
+import yaml
 
 from rosdoctor import __version__
 from rosdoctor.common import Issue, parse_launcher, run_ros2
@@ -27,15 +32,19 @@ def parse_topic_info_verbose(text: str) -> list[EndpointQoS]:
     """Parse `ros2 topic info -v <topic>` output into EndpointQoS entries."""
     endpoints: list[EndpointQoS] = []
     cur_node = ""
+    cur_ns = ""
     cur_kind = ""
     cur_rel = ""
     cur_dur = ""
 
     def _flush() -> None:
         if cur_kind in ("PUBLISHER", "SUBSCRIPTION"):
+            name = cur_node or "<unknown>"
+            if cur_ns and cur_ns != "/":
+                name = f"{cur_ns.rstrip('/')}/{name.lstrip('/')}"
             endpoints.append(
                 EndpointQoS(
-                    node=cur_node or "<unknown>",
+                    node=name,
                     kind=cur_kind,
                     reliability=cur_rel or "UNKNOWN",
                     durability=cur_dur or "UNKNOWN",
@@ -47,9 +56,12 @@ def parse_topic_info_verbose(text: str) -> list[EndpointQoS]:
         if s.startswith("Node name:"):
             _flush()
             cur_node = s.split(":", 1)[1].strip()
+            cur_ns = ""
             cur_kind = ""
             cur_rel = ""
             cur_dur = ""
+        elif s.startswith("Node namespace:"):
+            cur_ns = s.split(":", 1)[1].strip()
         elif s.startswith("Endpoint type:"):
             cur_kind = s.split(":", 1)[1].strip().upper()
         elif s.startswith("Reliability:"):
@@ -123,10 +135,14 @@ class TFEdge:
     qy: float = 0.0
     qz: float = 0.0
     qw: float = 1.0
+    has_rotation: bool = True
 
 
-def parse_tf_echo_edges(text: str) -> list[TFEdge]:
-    """Extract (parent -> child) TF edges and rotations from `ros2 topic echo` YAML output."""
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _parse_tf_regex(text: str) -> list[TFEdge]:
     edges: list[TFEdge] = []
     blocks = re.split(r"(?m)^\s*-\s*header:", text)
     for blk in blocks[1:]:
@@ -142,9 +158,56 @@ def parse_tf_echo_edges(text: str) -> list[TFEdge]:
         )
         if rot_m:
             qx, qy, qz, qw = (float(rot_m.group(i)) for i in range(1, 5))
+            has_rot = True
         else:
             qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
-        edges.append(TFEdge(parent=parent, child=child, qx=qx, qy=qy, qz=qz, qw=qw))
+            has_rot = False
+        edges.append(
+            TFEdge(parent=parent, child=child, qx=qx, qy=qy, qz=qz, qw=qw, has_rotation=has_rot)
+        )
+    return edges
+
+
+def parse_tf_echo_edges(text: str) -> list[TFEdge]:
+    """Extract (parent -> child) TF edges and rotations from `ros2 topic echo` YAML output."""
+    edges: list[TFEdge] = []
+    for chunk in re.split(r"(?m)^---\s*$", text):
+        if not chunk.strip():
+            continue
+        parsed_any = False
+        try:
+            docs = list(yaml.safe_load_all(chunk))
+        except yaml.YAMLError:
+            edges.extend(_parse_tf_regex(chunk))
+            continue
+        for doc in docs:
+            if not isinstance(doc, dict) or not isinstance(doc.get("transforms"), list):
+                continue
+            for item in doc["transforms"]:
+                if not isinstance(item, dict):
+                    continue
+                hdr = item.get("header")
+                parent = str(hdr.get("frame_id", "")).strip() if isinstance(hdr, dict) else ""
+                child = str(item.get("child_frame_id", "")).strip()
+                if not (parent and child):
+                    continue
+                tf = item.get("transform")
+                rot = tf.get("rotation") if isinstance(tf, dict) else None
+                if (
+                    isinstance(rot, dict)
+                    and all(_is_num(rot.get(k)) for k in ("x", "y", "z", "w"))
+                ):
+                    qx, qy, qz, qw = (float(rot[k]) for k in ("x", "y", "z", "w"))
+                    has_rot = True
+                else:
+                    qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
+                    has_rot = False
+                edges.append(
+                    TFEdge(parent=parent, child=child, qx=qx, qy=qy, qz=qz, qw=qw, has_rotation=has_rot)
+                )
+                parsed_any = True
+        if not parsed_any:
+            edges.extend(_parse_tf_regex(chunk))
     return edges
 
 
@@ -155,6 +218,7 @@ def analyze_tf_edges(edges: list[TFEdge]) -> tuple[list[Issue], dict[str, list[s
     children_of: dict[str, set[str]] = defaultdict(set)
     all_frames: set[str] = set()
     optical_checked: set[str] = set()
+    quat_checked: set[tuple[str, str]] = set()
 
     for e in edges:
         all_frames.add(e.parent)
@@ -162,23 +226,36 @@ def analyze_tf_edges(edges: list[TFEdge]) -> tuple[list[Issue], dict[str, list[s
         parents_of[e.child].add(e.parent)
         children_of[e.parent].add(e.child)
 
-        if (
-            e.child.endswith("_optical_frame")
-            and e.child not in optical_checked
-            and abs(e.qx) < 1e-3
-            and abs(e.qy) < 1e-3
-            and abs(e.qz) < 1e-3
-            and abs(abs(e.qw) - 1.0) < 1e-3
-        ):
-            optical_checked.add(e.child)
-            issues.append(
-                Issue(
-                    severity="warn",
-                    kind="TF_OPTICAL_IDENTITY",
-                    message=f"Optical frame '{e.child}' has identity rotation relative to '{e.parent}'",
-                    hint="REP-103 optical frames normally rotate (-pi/2, 0, -pi/2) so +Z points forward.",
+        if e.has_rotation:
+            norm = math.sqrt(e.qx * e.qx + e.qy * e.qy + e.qz * e.qz + e.qw * e.qw)
+            edge_key = (e.parent, e.child)
+            if abs(norm - 1.0) > 1e-2 and edge_key not in quat_checked:
+                quat_checked.add(edge_key)
+                issues.append(
+                    Issue(
+                        severity="warn",
+                        kind="TF_NON_UNIT_QUAT",
+                        message=f"Transform '{e.parent}' -> '{e.child}' has non-unit quaternion (norm={norm:.4f})",
+                        hint="Normalize quaternion (x, y, z, w) to unit length.",
+                    )
                 )
-            )
+            if (
+                e.child.endswith("_optical_frame")
+                and e.child not in optical_checked
+                and abs(e.qx) < 1e-3
+                and abs(e.qy) < 1e-3
+                and abs(e.qz) < 1e-3
+                and abs(abs(e.qw) - 1.0) < 1e-3
+            ):
+                optical_checked.add(e.child)
+                issues.append(
+                    Issue(
+                        severity="warn",
+                        kind="TF_OPTICAL_IDENTITY",
+                        message=f"Optical frame '{e.child}' has identity rotation relative to '{e.parent}'",
+                        hint="REP-103 optical frames normally rotate (-pi/2, 0, -pi/2) so +Z points forward.",
+                    )
+                )
 
     for child, pars in sorted(parents_of.items()):
         if len(pars) > 1:
@@ -209,20 +286,22 @@ def analyze_tf_edges(edges: list[TFEdge]) -> tuple[list[Issue], dict[str, list[s
     def _dfs(node: str) -> bool:
         visited.add(node)
         in_stack.add(node)
-        for ch in children_of.get(node, ()):
-            if ch in in_stack:
-                issues.append(
-                    Issue(
-                        severity="error",
-                        kind="TF_CYCLE",
-                        message=f"Cycle detected in TF tree involving '{node}' -> '{ch}'",
+        try:
+            for ch in children_of.get(node, ()):
+                if ch in in_stack:
+                    issues.append(
+                        Issue(
+                            severity="error",
+                            kind="TF_CYCLE",
+                            message=f"Cycle detected in TF tree involving '{node}' -> '{ch}'",
+                        )
                     )
-                )
-                return True
-            if ch not in visited and _dfs(ch):
-                return True
-        in_stack.remove(node)
-        return False
+                    return True
+                if ch not in visited and _dfs(ch):
+                    return True
+            return False
+        finally:
+            in_stack.remove(node)
 
     for f in sorted(all_frames):
         if f not in visited:
@@ -230,6 +309,34 @@ def analyze_tf_edges(edges: list[TFEdge]) -> tuple[list[Issue], dict[str, list[s
 
     tree = {k: sorted(v) for k, v in sorted(children_of.items())}
     return issues, tree, roots
+
+
+def tf_tree_to_mermaid(tree: dict[str, list[str]]) -> str:
+    """Render a TF adjacency map as a Mermaid flowchart."""
+    lines = ["flowchart TD"]
+    ids: dict[str, str] = {}
+    used: set[str] = set()
+
+    def _nid(frame: str) -> str:
+        if frame not in ids:
+            base = re.sub(r"[^A-Za-z0-9_]", "_", frame) or "frame"
+            cand = base
+            idx = 1
+            while cand in used:
+                idx += 1
+                cand = f"{base}_{idx}"
+            used.add(cand)
+            ids[frame] = cand
+        return ids[frame]
+
+    for parent, children in sorted(tree.items()):
+        pid = _nid(parent)
+        plabel = parent.replace('"', "'")
+        for child in children:
+            cid = _nid(child)
+            clabel = child.replace('"', "'")
+            lines.append(f'    {pid}["{plabel}"] --> {cid}["{clabel}"]')
+    return "\n".join(lines)
 
 
 @dataclass
@@ -257,6 +364,15 @@ class DoctorReport:
         }
 
 
+def _parse_sim_time(text: str) -> bool | None:
+    m = re.search(r"boolean value is:\s*(true|false)", text, re.IGNORECASE)
+    if not m:
+        m = re.search(r"\b(true|false)\b", text, re.IGNORECASE)
+    if not m:
+        return None
+    return m.group(1).lower() == "true"
+
+
 def audit_live_graph(
     launcher: list[str] | None = None,
     *,
@@ -280,8 +396,11 @@ def audit_live_graph(
         return report
 
     topics = [t.strip() for t in out.splitlines() if t.strip() and t.strip() not in INTERNAL_TOPICS]
-    for topic in topics:
-        irc, iout, _ = run_ros2(launcher, "topic", "info", "-v", topic, timeout=5.0)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        topic_results = list(
+            pool.map(lambda t: run_ros2(launcher, "topic", "info", "-v", t, timeout=5.0), topics)
+        )
+    for topic, (irc, iout, _) in zip(topics, topic_results):
         if irc != 0:
             continue
         report.topics_checked += 1
@@ -303,24 +422,42 @@ def audit_live_graph(
         nrc, nout, _ = run_ros2(launcher, "node", "list")
         if nrc == 0:
             nodes = [n.strip() for n in nout.splitlines() if n.strip()]
+            report.nodes_checked = len(nodes)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                param_results = list(
+                    pool.map(
+                        lambda n: run_ros2(launcher, "param", "get", n, "use_sim_time", timeout=3.0),
+                        nodes,
+                    )
+                )
             sim_map: dict[str, bool] = {}
-            for node in nodes:
-                report.nodes_checked += 1
-                prc, pout, _ = run_ros2(launcher, "param", "get", node, "use_sim_time", timeout=3.0)
+            for node, (prc, pout, _) in zip(nodes, param_results):
                 if prc == 0:
-                    low = pout.lower()
-                    if "true" in low:
-                        sim_map[node] = True
-                    elif "false" in low:
-                        sim_map[node] = False
+                    val = _parse_sim_time(pout)
+                    if val is not None:
+                        sim_map[node] = val
             report.issues.extend(check_sim_time_consistency(sim_map))
+            if any(sim_map.values()) and "/clock" not in topics:
+                report.issues.append(
+                    Issue(
+                        severity="warn",
+                        kind="MISSING_CLOCK",
+                        message="Nodes have use_sim_time=True, but '/clock' is absent from active topics",
+                        hint="Start the simulation clock publisher or set use_sim_time:=false.",
+                    )
+                )
 
     if check_lifecycle:
         lrc, lout, _ = run_ros2(launcher, "lifecycle", "nodes", timeout=4.0)
         if lrc == 0:
-            for node in [n.strip() for n in lout.splitlines() if n.strip()]:
-                grc, gout, _ = run_ros2(launcher, "lifecycle", "get", node, timeout=3.0)
-                if grc == 0 and "active" not in gout.lower():
+            lnodes = [n.strip() for n in lout.splitlines() if n.strip()]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                lc_results = list(
+                    pool.map(lambda n: run_ros2(launcher, "lifecycle", "get", n, timeout=3.0), lnodes)
+                )
+            for node, (grc, gout, _) in zip(lnodes, lc_results):
+                # Word boundary prevents matching "inactive" as active.
+                if grc == 0 and not re.search(r"\bactive\b", gout, re.IGNORECASE):
                     report.issues.append(
                         Issue(
                             severity="warn",
@@ -334,11 +471,14 @@ def audit_live_graph(
 
 
 def audit_live_tf(launcher: list[str] | None = None) -> DoctorReport:
-    """Sample /tf_static and /tf and audit TF tree structure."""
+    """Sample /tf_static and /tf over a short window and audit TF tree structure."""
     report = DoctorReport(mode="tf")
-    _, out_static, _ = run_ros2(launcher, "topic", "echo", "--once", "/tf_static", timeout=4.0)
-    _, out_dyn, _ = run_ros2(launcher, "topic", "echo", "--once", "/tf", timeout=4.0)
-    edges = parse_tf_echo_edges(out_static + "\n" + out_dyn)
+    # Collect for ~1.5s instead of --once so multiple broadcasters are captured.
+    _, out_static, _ = run_ros2(
+        launcher, "topic", "echo", "--qos-durability", "transient_local", "/tf_static", timeout=1.5
+    )
+    _, out_dyn, _ = run_ros2(launcher, "topic", "echo", "/tf", timeout=1.5)
+    edges = parse_tf_echo_edges(out_static + "\n---\n" + out_dyn)
     if not edges:
         report.issues.append(
             Issue(
@@ -373,13 +513,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dangling", action="store_true", help="Also warn on topics with subscribers but no publishers")
     ap.add_argument("--no-sim-time", action="store_true", help="Skip use_sim_time consistency check")
     ap.add_argument("--no-lifecycle", action="store_true", help="Skip lifecycle node state check")
+    ap.add_argument("--tf-mermaid", action="store_true", help="Output TF tree as a Mermaid flowchart")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print report as JSON")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    launcher = parse_launcher(args.launcher)
+    try:
+        launcher = parse_launcher(args.launcher)
+    except ValueError as exc:
+        print(f"rosdoctor: invalid --launcher: {exc}", file=sys.stderr)
+        return 2
 
     if args.mode == "graph":
         report = audit_live_graph(
@@ -397,7 +542,10 @@ def main(argv: list[str] | None = None) -> int:
             check_sim_time=not args.no_sim_time,
             check_lifecycle=not args.no_lifecycle,
         )
-        tf_rep = audit_live_tf(launcher or None)
+        if any(i.kind == "ROS2_UNREACHABLE" for i in g_rep.issues):
+            tf_rep = DoctorReport(mode="tf")
+        else:
+            tf_rep = audit_live_tf(launcher or None)
         report = DoctorReport(
             mode="all",
             topics_checked=g_rep.topics_checked,
@@ -408,7 +556,12 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.as_json:
-        print(json.dumps(report.to_dict(), indent=2))
+        payload = report.to_dict()
+        if args.tf_mermaid:
+            payload["tf_mermaid"] = tf_tree_to_mermaid(report.tf_tree)
+        print(json.dumps(payload, indent=2))
+    elif args.tf_mermaid:
+        print(tf_tree_to_mermaid(report.tf_tree))
     else:
         print(
             f"=== rosdoctor ({report.mode}) | topics={report.topics_checked} "

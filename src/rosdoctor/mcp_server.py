@@ -3,20 +3,35 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from rosdoctor import __version__
 from rosdoctor.bagprobe import inspect_bag, plot_bag_summary, slice_bag_topic
 from rosdoctor.common import parse_launcher
-from rosdoctor.doctor import audit_live_graph, audit_live_tf
+from rosdoctor.doctor import DoctorReport, audit_live_graph, audit_live_tf
 from rosdoctor.nav2probe import audit_nav2_params, run_live_goal_probe
 from rosdoctor.urdfcheck import audit_urdf
 
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "rosdoctor_all",
+        "description": "Run both live ROS 2 graph and TF tree audits (short-circuits TF if ROS 2 is unreachable).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "launcher": {"type": "string"},
+                "dangling": {"type": "boolean", "default": False},
+                "no_sim_time": {"type": "boolean", "default": False},
+                "no_lifecycle": {"type": "boolean", "default": False},
+            },
+        },
+    },
     {
         "name": "rosdoctor_graph",
         "description": "Audit a live ROS 2 graph for QoS reliability/durability mismatches, mixed use_sim_time, and inactive lifecycle nodes.",
@@ -25,6 +40,8 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "launcher": {"type": "string"},
                 "dangling": {"type": "boolean", "default": False},
+                "no_sim_time": {"type": "boolean", "default": False},
+                "no_lifecycle": {"type": "boolean", "default": False},
             },
         },
     },
@@ -48,6 +65,17 @@ TOOLS: list[dict[str, Any]] = [
                 "launcher": {"type": "string"},
             },
             "required": ["target"],
+        },
+    },
+    {
+        "name": "bagprobe_info",
+        "description": "Summarize rosbag2 duration, topics, message counts, rates, and max gaps without running anomaly detection.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bag": {"type": "string"},
+            },
+            "required": ["bag"],
         },
     },
     {
@@ -86,6 +114,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "bag": {"type": "string"},
                 "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
             },
             "required": ["bag", "out"],
         },
@@ -124,8 +153,33 @@ TOOLS: list[dict[str, Any]] = [
 def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     launcher = parse_launcher(args.get("launcher")) or None
 
-    if name == "rosdoctor_graph":
-        res = audit_live_graph(launcher, include_dangling=bool(args.get("dangling", False))).to_dict()
+    if name == "rosdoctor_all":
+        g_rep = audit_live_graph(
+            launcher,
+            include_dangling=bool(args.get("dangling", False)),
+            check_sim_time=not bool(args.get("no_sim_time", False)),
+            check_lifecycle=not bool(args.get("no_lifecycle", False)),
+        )
+        tf_rep = (
+            DoctorReport(mode="tf")
+            if any(i.kind == "ROS2_UNREACHABLE" for i in g_rep.issues)
+            else audit_live_tf(launcher)
+        )
+        res = DoctorReport(
+            mode="all",
+            topics_checked=g_rep.topics_checked,
+            nodes_checked=g_rep.nodes_checked,
+            tf_roots=tf_rep.tf_roots,
+            tf_tree=tf_rep.tf_tree,
+            issues=g_rep.issues + tf_rep.issues,
+        ).to_dict()
+    elif name == "rosdoctor_graph":
+        res = audit_live_graph(
+            launcher,
+            include_dangling=bool(args.get("dangling", False)),
+            check_sim_time=not bool(args.get("no_sim_time", False)),
+            check_lifecycle=not bool(args.get("no_lifecycle", False)),
+        ).to_dict()
     elif name == "rosdoctor_tf":
         res = audit_live_tf(launcher).to_dict()
     elif name == "urdfcheck_audit":
@@ -135,6 +189,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             package_dir=args.get("package_dir"),
             launcher=launcher,
         ).to_dict()
+    elif name == "bagprobe_info":
+        res = inspect_bag(str(args["bag"]), detect_anomalies=False).to_dict()
     elif name == "bagprobe_anomalies":
         res = inspect_bag(
             str(args["bag"]),
@@ -151,7 +207,12 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             max_samples=int(args.get("max_samples", 30)),
         )
     elif name == "bagprobe_plot":
-        res = {"out_path": plot_bag_summary(str(args["bag"]), str(args["out"]))}
+        out_path = plot_bag_summary(str(args["bag"]), str(args["out"]))
+        content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps({"out_path": out_path}, indent=2)}]
+        if bool(args.get("return_image", False)):
+            data = base64.b64encode(Path(out_path).read_bytes()).decode("ascii")
+            content.append({"type": "image", "data": data, "mimeType": "image/png"})
+        return {"content": content, "isError": False}
     elif name == "nav2probe_audit":
         res = audit_nav2_params(
             str(args["params"]), min_doorway_m=float(args.get("doorway", 0.0))
@@ -178,6 +239,8 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
 
     if method == "notifications/initialized":
         return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "initialize":
         return {
             "jsonrpc": "2.0",
@@ -218,6 +281,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             msg = json.loads(line)
         except ValueError:
+            sys.stdout.write(
+                json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}) + "\n"
+            )
+            sys.stdout.flush()
             continue
         resp = handle_request(msg)
         if resp is not None:

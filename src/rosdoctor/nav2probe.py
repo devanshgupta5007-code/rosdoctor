@@ -36,27 +36,95 @@ class Nav2AuditReport:
         }
 
 
-def _extract_robot_radius(costmap_params: dict[str, Any]) -> float | None:
-    if isinstance(costmap_params.get("robot_radius"), (int, float)):
-        return float(costmap_params["robot_radius"])
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _point_to_seg_dist(ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    t = 0.0 if denom == 0.0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / denom))
+    return math.hypot(ax + t * dx, ay + t * dy)
+
+
+def _footprint_metrics(costmap_params: dict[str, Any]) -> tuple[float, float] | None:
+    """Return (inscribed_radius, min_width) for robot_radius or polygon footprint."""
+    raw_r = costmap_params.get("robot_radius")
+    if _is_num(raw_r):
+        r = float(raw_r)
+        return r, 2.0 * r
+
     fp = costmap_params.get("footprint")
-    if isinstance(fp, str) and fp.strip().startswith("["):
+    pts_raw: Any = None
+    if isinstance(fp, list):
+        pts_raw = fp
+    elif isinstance(fp, str) and fp.strip().startswith("["):
         try:
-            pts = yaml.safe_load(fp)
-            if isinstance(pts, list) and pts:
-                return max(math.hypot(float(p[0]), float(p[1])) for p in pts if len(p) >= 2)
-        except Exception:  # noqa: BLE001
+            pts_raw = yaml.safe_load(fp)
+        except yaml.YAMLError:
             return None
-    return None
+    if not isinstance(pts_raw, list) or not pts_raw:
+        return None
+
+    pts: list[tuple[float, float]] = []
+    for p in pts_raw:
+        if isinstance(p, (list, tuple)) and len(p) >= 2 and _is_num(p[0]) and _is_num(p[1]):
+            pts.append((float(p[0]), float(p[1])))
+    if not pts:
+        return None
+
+    raw_pad = costmap_params.get("footprint_padding", 0.0)
+    pad = float(raw_pad) if _is_num(raw_pad) else 0.0
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    min_width = min(max(xs) - min(xs), max(ys) - min(ys)) + 2.0 * pad
+    if len(pts) == 1:
+        inscribed = math.hypot(pts[0][0], pts[0][1]) + pad
+    else:
+        n = len(pts)
+        inscribed = min(
+            _point_to_seg_dist(pts[i][0], pts[i][1], pts[(i + 1) % n][0], pts[(i + 1) % n][1])
+            for i in range(n)
+        ) + pad
+    return inscribed, min_width
+
+
+def _extract_robot_radius(costmap_params: dict[str, Any]) -> float | None:
+    metrics = _footprint_metrics(costmap_params)
+    return metrics[0] if metrics is not None else None
 
 
 def _find_inflation_radius(costmap_params: dict[str, Any]) -> float | None:
+    plugins = costmap_params.get("plugins")
+    active_plugins = {str(p) for p in plugins} if isinstance(plugins, list) else None
     for k, v in costmap_params.items():
         if isinstance(v, dict) and "inflation_radius" in v:
-            return float(v["inflation_radius"])
-        if k == "inflation_radius" and isinstance(v, (int, float)):
+            if active_plugins is not None and k not in active_plugins:
+                continue
+            val = v["inflation_radius"]
+            if _is_num(val):
+                return float(val)
+        if k == "inflation_radius" and _is_num(v):
             return float(v)
     return None
+
+
+def _find_costmaps(node: Any, prefix: str = "") -> list[tuple[str, dict[str, Any]]]:
+    found: list[tuple[str, dict[str, Any]]] = []
+    if not isinstance(node, dict):
+        return found
+    for k, v in node.items():
+        if not isinstance(v, dict):
+            continue
+        label = f"{prefix}/{k}" if prefix else str(k)
+        if k in ("local_costmap", "global_costmap"):
+            inner = v.get(k) if isinstance(v.get(k), dict) else v
+            cparams = inner.get("ros__parameters") if isinstance(inner, dict) else None
+            if isinstance(cparams, dict):
+                found.append((label, cparams))
+                continue
+        found.extend(_find_costmaps(v, label))
+    return found
 
 
 def audit_nav2_params(
@@ -119,44 +187,50 @@ def audit_nav2_params(
             )
         )
 
-    # 3. Inspect local_costmap and global_costmap geometry & inflation
-    for cmap_key in ("local_costmap", "global_costmap"):
-        cmap_root = raw.get(cmap_key)
-        if not isinstance(cmap_root, dict):
-            continue
-        inner = cmap_root.get(cmap_key) if isinstance(cmap_root.get(cmap_key), dict) else cmap_root
-        cparams = inner.get("ros__parameters") if isinstance(inner, dict) else None
-        if not isinstance(cparams, dict):
-            continue
+    # 3. Inspect local_costmap and global_costmap (including namespaced YAMLs)
+    for cmap_label, cparams in _find_costmaps(raw):
+        plugins = cparams.get("plugins")
+        if isinstance(plugins, list):
+            for pname in plugins:
+                if not isinstance(cparams.get(pname), dict):
+                    issues.append(
+                        Issue(
+                            "warn",
+                            "MISSING_PLUGIN_CONFIG",
+                            f"{cmap_label}: plugin '{pname}' listed in plugins but has no config block",
+                        )
+                    )
 
-        r_rad = _extract_robot_radius(cparams)
+        metrics = _footprint_metrics(cparams)
         inf_rad = _find_inflation_radius(cparams)
-        if r_rad is None:
+        if metrics is None:
             issues.append(
                 Issue(
                     "warn",
                     "MISSING_FOOTPRINT",
-                    f"{cmap_key} defines neither robot_radius nor footprint",
+                    f"{cmap_label} defines neither robot_radius nor footprint",
                 )
             )
-        elif inf_rad is not None:
-            if inf_rad <= r_rad:
-                issues.append(
-                    Issue(
-                        "error",
-                        "INFLATION_TOO_SMALL",
-                        f"{cmap_key}: inflation_radius ({inf_rad:.2f}m) <= robot_radius ({r_rad:.2f}m)",
-                        hint="Set inflation_radius > robot_radius so the planner leaves clearance around walls.",
-                    )
+            continue
+
+        r_rad, min_width = metrics
+        if inf_rad is not None and inf_rad <= r_rad:
+            issues.append(
+                Issue(
+                    "error",
+                    "INFLATION_TOO_SMALL",
+                    f"{cmap_label}: inflation_radius ({inf_rad:.2f}m) <= inscribed radius ({r_rad:.2f}m)",
+                    hint="Set inflation_radius > inscribed radius so the planner leaves clearance around walls.",
                 )
-            if min_doorway_m > 0.0 and (2.0 * r_rad) >= min_doorway_m:
-                issues.append(
-                    Issue(
-                        "error",
-                        "FOOTPRINT_EXCEEDS_DOORWAY",
-                        f"{cmap_key}: robot diameter ({2.0 * r_rad:.2f}m) >= doorway width ({min_doorway_m:.2f}m)",
-                    )
+            )
+        if min_doorway_m > 0.0 and min_width >= min_doorway_m:
+            issues.append(
+                Issue(
+                    "error",
+                    "FOOTPRINT_EXCEEDS_DOORWAY",
+                    f"{cmap_label}: robot width ({min_width:.2f}m) >= doorway width ({min_doorway_m:.2f}m)",
                 )
+            )
 
     return Nav2AuditReport(params_path=str(path), nodes_found=nodes_found, issues=issues)
 
@@ -173,11 +247,16 @@ def run_live_goal_probe(
     """Send a NavigateToPose goal and report structured outcome + diagnosis."""
     half = math.radians(yaw_deg) * 0.5
     qz, qw = math.sin(half), math.cos(half)
-    goal_yaml = (
-        f"{{pose: {{header: {{frame_id: '{frame}'}}, "
-        f"pose: {{position: {{x: {x:.3f}, y: {y:.3f}, z: 0.0}}, "
-        f"orientation: {{z: {qz:.5f}, w: {qw:.5f}}}}}}}}}"
-    )
+    goal_obj = {
+        "pose": {
+            "header": {"frame_id": frame},
+            "pose": {
+                "position": {"x": round(x, 3), "y": round(y, 3), "z": 0.0},
+                "orientation": {"z": round(qz, 5), "w": round(qw, 5)},
+            },
+        }
+    }
+    goal_yaml = yaml.safe_dump(goal_obj, default_flow_style=True, sort_keys=False).strip()
     rc, out, err = run_ros2(
         launcher,
         "action",
@@ -189,19 +268,38 @@ def run_live_goal_probe(
         timeout=timeout,
     )
     combined = (out + "\n" + err).strip()
-    status = "SUCCEEDED" if (rc == 0 and "SUCCEEDED" in combined.upper()) else (
-        "TIMEOUT" if rc == 124 else (
-            "ABORTED" if "ABORTED" in combined.upper() else (
-                "REJECTED" if "REJECTED" in combined.upper() else "FAILED"
-            )
+    upper = combined.upper()
+    if rc == 0 and "SUCCEEDED" in upper:
+        status = "SUCCEEDED"
+    elif rc == 124:
+        status = "TIMEOUT"
+        # Best-effort cancel so the robot does not keep driving after timeout.
+        run_ros2(
+            launcher,
+            "service",
+            "call",
+            "/navigate_to_pose/_action/cancel_goal",
+            "action_msgs/srv/CancelGoal",
+            "{}",
+            timeout=3.0,
         )
-    )
+    elif "CANCELED" in upper or "CANCELLED" in upper:
+        status = "CANCELED"
+    elif "ABORTED" in upper:
+        status = "ABORTED"
+    elif "REJECTED" in upper:
+        status = "REJECTED"
+    else:
+        status = "FAILED"
+
     recoveries = re.findall(r"number_of_recoveries:\s*(\d+)", combined)
     max_rec = max((int(r) for r in recoveries), default=0)
 
     diagnosis = "Goal reached cleanly."
     if status == "TIMEOUT":
         diagnosis = f"Goal did not finish within {timeout:.0f}s (check controller speed, stall, or blocked costmap)."
+    elif status == "CANCELED":
+        diagnosis = "Goal was canceled before completion."
     elif status == "ABORTED":
         diagnosis = (
             f"Nav2 aborted goal after {max_rec} recoveries "
@@ -270,9 +368,16 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
                 launcher=parse_launcher(args.launcher) or None,
             )
-            print(json.dumps(res, indent=2))
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(
+                    f"=== nav2probe run: status={res['status']} | goal={res['goal']} ({res['frame']}) "
+                    f"| recoveries={res['recoveries']} ==="
+                )
+                print(f"  -> {res['diagnosis']}")
             return 0 if res["status"] == "SUCCEEDED" else 1
-    except (FileNotFoundError, TypeError, ValueError) as exc:
+    except (FileNotFoundError, TypeError, ValueError, yaml.YAMLError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     return 0

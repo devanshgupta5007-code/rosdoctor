@@ -49,7 +49,8 @@ def run_ros2(
             timeout=timeout,
         )
         return proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired:
-        return 124, "", f"Command timed out after {timeout:.1f}s: {' '.join(cmd)}"
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return 124, out, f"Command timed out after {timeout:.1f}s: {' '.join(cmd)}"
     except OSError as exc:
         return 127, "", str(exc)
